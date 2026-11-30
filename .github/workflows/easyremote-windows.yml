@@ -375,8 +375,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $App = 'EasyRemote'
-          $installer = (Get-Item -LiteralPath ".\SignOutput\${App}-${env:VERSION}-x86_64.exe").FullName
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
+          $installerPath = if ($env:SMOKE_INSTALLER) { $env:SMOKE_INSTALLER } else { ".\SignOutput\${App}-${env:VERSION}-x86_64.exe" }
+          $installer = (Get-Item -LiteralPath $installerPath).FullName
           $dir = Join-Path $env:ProgramFiles $App
           $exe = Join-Path $dir "${App}.exe"
           $extractDir = Join-Path $env:LOCALAPPDATA $App.ToLowerInvariant()
@@ -395,9 +396,11 @@ jobs:
           $display = if ($cfg -and $cfg.'app-display-name') { [string]$cfg.'app-display-name' } else { $App }
 
           # 0. The unpacked build loads and reports its version (GUI-subsystem exe: pipe it).
-          $v = (& ".\rustdesk\${App}.exe" --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0) { throw "Unpacked ${App}.exe --version exited with $LASTEXITCODE." }
-          if ($v -cne $env:VERSION) { throw "Unpacked ${App}.exe reports version '$v', expected '${env:VERSION}'." }
+          if (Test-Path -LiteralPath ".\rustdesk\${App}.exe") {
+            $v = (& ".\rustdesk\${App}.exe" --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Unpacked ${App}.exe --version exited with $LASTEXITCODE." }
+            if ($v -cne $env:VERSION) { throw "Unpacked ${App}.exe reports version '$v', expected '${env:VERSION}'." }
+          }
 
           # 1. Must already be elevated, otherwise the installer blocks on a UAC prompt.
           $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -430,12 +433,12 @@ jobs:
           foreach ($f in @(
               $exe,
               (Join-Path $dir 'librustdesk.dll'),
-              (Join-Path $dir 'custom.txt'),
               (Join-Path $dir "Uninstall ${App}.lnk"),
               (Join-Path $startMenu "${App}\Uninstall ${App}.lnk"),
               (Join-Path $startMenu "Startup\${App} Tray.lnk"))) {
             if (-not (Test-Path -LiteralPath $f)) { $problems.Add("missing: $f") }
           }
+          if ($env:SMOKE_STOCK -ne '1' -and -not (Test-Path -LiteralPath (Join-Path $dir 'custom.txt'))) { $problems.Add('missing: custom.txt in the install directory') }
           foreach ($folder in @((Join-Path $env:PUBLIC 'Desktop'), (Join-Path $startMenu $App))) {
             $found = @($App, $display | Select-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $folder "$_.lnk") })
             if ($found.Count -eq 0) {
@@ -458,7 +461,7 @@ jobs:
             if ($u.InstallLocation -ne $dir) { $problems.Add("InstallLocation is '$($u.InstallLocation)', expected '$dir'") }
             if ($u.UninstallString -ne "`"$exe`" --uninstall") { $problems.Add("UninstallString is '$($u.UninstallString)'") }
           }
-          if (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'RustDesk')) {
+          if ($env:SMOKE_STOCK -ne '1' -and (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'RustDesk'))) {
             $problems.Add('Program Files\RustDesk exists: installed under the stock name, so the custom.txt signature was not accepted.')
           }
 
@@ -491,7 +494,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $App = 'EasyRemote'
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
           $dir = Join-Path $env:ProgramFiles $App
           $exe = Join-Path $dir "${App}.exe"   # IPC commands only work from the installed exe
           $denied = 'Installation and administrative privileges required!'
@@ -544,7 +547,7 @@ jobs:
           } catch {
             Write-Host '::warning::Could not decode the installed custom.txt; server options are only checked for being non-empty.'
           }
-          foreach ($name in 'custom-rendezvous-server', 'key') {
+          foreach ($name in $(if ($env:SMOKE_STOCK -eq '1') { @() } else { @('custom-rendezvous-server', 'key') })) {
             $actual = (& $exe --option $name | Out-String).Trim()
             if ($actual -ceq $denied -or $actual -match 'disabled!$') { throw "--option $name was refused: $actual" }
             if (-not $actual) { throw "--option $name is empty: the custom.txt server settings are not in effect." }
@@ -573,7 +576,7 @@ jobs:
         timeout-minutes: 5
         run: |
           $ErrorActionPreference = 'Continue'
-          $App = 'EasyRemote'
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
           $dir = Join-Path $env:ProgramFiles $App
 
           # Server logs contain the rendezvous host: mask server values before anything is printed (best effort).
@@ -620,6 +623,20 @@ jobs:
             Format-List TimeCreated, Id, Message | Out-String -Width 300 | Write-Host
           Write-Host '::endgroup::'
 
+          Write-Host '::group::Application crash events (last 30 min)'
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 2000 -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -in 'Application Error', 'Windows Error Reporting', 'Application Hang' } | Select-Object -First 6 |
+            Format-List TimeCreated, ProviderName, Id, Message | Out-String -Width 300 | Write-Host
+          Write-Host '::endgroup::'
+
+          Write-Host '::group::server process lifetime'
+          foreach ($n in 1..6) {
+            $procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE '${App}%'" | Where-Object { $_.CommandLine -match '--server' })
+            Write-Host ("{0:HH:mm:ss} --server processes: {1}" -f (Get-Date), (($procs | ForEach-Object { "pid=$($_.ProcessId) session=$($_.SessionId) started=$($_.CreationDate.ToString('HH:mm:ss'))" }) -join '; '))
+            Start-Sleep -Seconds 2
+          }
+          Write-Host '::endgroup::'
+
           # Logs only. Do not print the *.toml config files: they hold the key pair and the password hash.
           $roots = @(
             (Join-Path $env:APPDATA "$App\log"),
@@ -627,7 +644,7 @@ jobs:
             (Join-Path $env:SystemRoot "System32\config\systemprofile\AppData\Roaming\$App\log"))
           foreach ($root in $roots) {
             if (-not (Test-Path -LiteralPath $root)) { Write-Host "no log directory: $root"; continue }
-            Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object LastWriteTime | ForEach-Object {
+            Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object LastWriteTime | Select-Object -Last 8 | ForEach-Object {
               Write-Host "::group::$($_.FullName)"
               Get-Content -LiteralPath $_.FullName -Tail 300
               Write-Host '::endgroup::'
@@ -642,7 +659,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $App = 'EasyRemote'
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
           $dir = Join-Path $env:ProgramFiles $App
           $exe = Join-Path $dir "${App}.exe"
           $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\${App}"

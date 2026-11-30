@@ -1,0 +1,400 @@
+# 이 파일은 자동 생성된다 (설치 파일 자동 시험만 따로 돌리는 용도).
+name: Smoke test EasyRemote installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Build run whose installer is tested
+        required: true
+        type: string
+      baseline-run-id:
+        description: Optional second build run to compare against
+        required: false
+        type: string
+        default: ""
+      stock:
+        description: Also run the official RustDesk installer as a control
+        type: boolean
+        default: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VERSION: "1.5.3"
+
+jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Choose targets
+        id: plan
+        shell: bash
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+          BASE_ID: ${{ inputs.baseline-run-id }}
+          STOCK: ${{ inputs.stock }}
+        run: |
+          items="{\"name\":\"candidate\",\"run\":\"$RUN_ID\",\"app\":\"EasyRemote\",\"stock\":\"0\"}"
+          if [ -n "$BASE_ID" ]; then
+            items="$items,{\"name\":\"baseline\",\"run\":\"$BASE_ID\",\"app\":\"EasyRemote\",\"stock\":\"0\"}"
+          fi
+          if [ "$STOCK" = "true" ]; then
+            items="$items,{\"name\":\"stock\",\"run\":\"\",\"app\":\"RustDesk\",\"stock\":\"1\"}"
+          fi
+          echo "matrix={\"target\":[$items]}" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    name: ${{ matrix.target.name }}
+    needs: [plan]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      SMOKE_APP: ${{ matrix.target.app }}
+      SMOKE_STOCK: ${{ matrix.target.stock }}
+    steps:
+      - name: Get the installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ matrix.target.run }}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+          CUSTOM_TXT: ${{ secrets.CUSTOM_TXT }}
+        run: |
+          mkdir -p SignOutput rustdesk dl
+          if [ "$SMOKE_STOCK" = "1" ]; then
+            curl -fsSL -o "./SignOutput/rustdesk-${VERSION}-x86_64.exe" \
+              "https://github.com/rustdesk/rustdesk/releases/download/${VERSION}/rustdesk-${VERSION}-x86_64.exe"
+            echo "SMOKE_INSTALLER=.\\SignOutput\\rustdesk-${VERSION}-x86_64.exe" >> "$GITHUB_ENV"
+          else
+            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name easyremote-windows-x86_64 --dir ./dl
+            for f in ./dl/*.enc; do
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -pass env:ARTIFACT_PASSWORD \
+                -in "$f" -out "./SignOutput/$(basename "${f%.enc}")"
+            done
+            (cd SignOutput && sha256sum -c ../dl/SHA256SUMS)
+            printf '%s' "$CUSTOM_TXT" > ./rustdesk/custom.txt
+          fi
+          ls -l SignOutput
+
+      - name: Smoke test - silent install
+        id: smoke_install
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
+          $installerPath = if ($env:SMOKE_INSTALLER) { $env:SMOKE_INSTALLER } else { ".\SignOutput\${App}-${env:VERSION}-x86_64.exe" }
+          $installer = (Get-Item -LiteralPath $installerPath).FullName
+          $dir = Join-Path $env:ProgramFiles $App
+          $exe = Join-Path $dir "${App}.exe"
+          $extractDir = Join-Path $env:LOCALAPPDATA $App.ToLowerInvariant()
+
+          # Expected names from the packaged custom.txt: base64(64-byte signature + JSON). Never printed.
+          $cfg = $null
+          try {
+            $raw = [Convert]::FromBase64String((Get-Content -LiteralPath '.\rustdesk\custom.txt' -Raw).Trim())
+            $cfg = [Text.Encoding]::UTF8.GetString($raw, 64, $raw.Length - 64) | ConvertFrom-Json
+          } catch {
+            Write-Host '::warning::Could not decode rustdesk/custom.txt; name checks fall back to the app name.'
+          }
+          if ($cfg -and $cfg.'app-name' -cne $App) {
+            throw "custom.txt sets app-name '$($cfg.'app-name')' but the exe is ${App}.exe; they must match."
+          }
+          $display = if ($cfg -and $cfg.'app-display-name') { [string]$cfg.'app-display-name' } else { $App }
+
+          # 0. The unpacked build loads and reports its version (GUI-subsystem exe: pipe it).
+          if (Test-Path -LiteralPath ".\rustdesk\${App}.exe") {
+            $v = (& ".\rustdesk\${App}.exe" --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Unpacked ${App}.exe --version exited with $LASTEXITCODE." }
+            if ($v -cne $env:VERSION) { throw "Unpacked ${App}.exe reports version '$v', expected '${env:VERSION}'." }
+          }
+
+          # 1. Must already be elevated, otherwise the installer blocks on a UAC prompt.
+          $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'This step is not elevated; --silent-install would block on a UAC prompt.'
+          }
+          if (Test-Path -LiteralPath $dir) { throw "$dir already exists before the test." }
+
+          # 2. No -Wait and no redirection: the installer leaves a long-lived --tray process behind.
+          $p = Start-Process -FilePath $installer -ArgumentList '--silent-install' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) { throw 'The self-extractor did not exit within 240 s.' }
+          if ($null -ne $p.ExitCode -and $p.ExitCode -ne 0) { throw "The self-extractor exited with $($p.ExitCode)." }
+
+          # 3. The real installer runs from the extraction directory and exits when its elevated script ends.
+          $deadline = (Get-Date).AddSeconds(420)
+          while ($true) {
+            $busy = @(Get-CimInstance Win32_Process -Filter "Name='${App}.exe'" |
+              Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($extractDir, [StringComparison]::OrdinalIgnoreCase) })
+            if ($busy.Count -eq 0) { break }
+            if ((Get-Date) -gt $deadline) {
+              throw "The installer is still running after 420 s: $(($busy | ForEach-Object { $_.CommandLine }) -join ' | ')"
+            }
+            Start-Sleep -Seconds 2
+          }
+
+          # 4. Files, shortcuts and registry written by the install script.
+          $problems = [System.Collections.Generic.List[string]]::new()
+          $startMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
+          foreach ($f in @(
+              $exe,
+              (Join-Path $dir 'librustdesk.dll'),
+              (Join-Path $dir "Uninstall ${App}.lnk"),
+              (Join-Path $startMenu "${App}\Uninstall ${App}.lnk"),
+              (Join-Path $startMenu "Startup\${App} Tray.lnk"))) {
+            if (-not (Test-Path -LiteralPath $f)) { $problems.Add("missing: $f") }
+          }
+          if ($env:SMOKE_STOCK -ne '1' -and -not (Test-Path -LiteralPath (Join-Path $dir 'custom.txt'))) { $problems.Add('missing: custom.txt in the install directory') }
+          foreach ($folder in @((Join-Path $env:PUBLIC 'Desktop'), (Join-Path $startMenu $App))) {
+            $found = @($App, $display | Select-Object -Unique | Where-Object { Test-Path -LiteralPath (Join-Path $folder "$_.lnk") })
+            if ($found.Count -eq 0) {
+              $problems.Add("no application shortcut in $folder")
+            } elseif ($display -ne $App -and $found -notcontains $display) {
+              Write-Host "::warning::The shortcut in $folder still uses '$App', not the app-display-name."
+            }
+          }
+          $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\${App}"
+          $u = Get-ItemProperty -LiteralPath $uninstKey -ErrorAction SilentlyContinue
+          if (-not $u) {
+            $problems.Add("missing registry key $uninstKey")
+          } else {
+            if (@($App, $display) -notcontains $u.DisplayName) {
+              $problems.Add("DisplayName is '$($u.DisplayName)'")
+            } elseif ($u.DisplayName -ne $display) {
+              Write-Host "::warning::DisplayName is '$($u.DisplayName)'; the app-display-name was not applied."
+            }
+            if ($u.DisplayVersion -ne $env:VERSION) { $problems.Add("DisplayVersion is '$($u.DisplayVersion)', expected '${env:VERSION}'") }
+            if ($u.InstallLocation -ne $dir) { $problems.Add("InstallLocation is '$($u.InstallLocation)', expected '$dir'") }
+            if ($u.UninstallString -ne "`"$exe`" --uninstall") { $problems.Add("UninstallString is '$($u.UninstallString)'") }
+          }
+          if ($env:SMOKE_STOCK -ne '1' -and (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'RustDesk'))) {
+            $problems.Add('Program Files\RustDesk exists: installed under the stock name, so the custom.txt signature was not accepted.')
+          }
+
+          # 5. Service: created and started by the last command of the install script.
+          #    sc.exe only; Get-Service keeps a handle open and can leave the service "marked for deletion".
+          $state = ''
+          $deadline = (Get-Date).AddSeconds(90)
+          while ($true) {
+            $state = (& sc.exe query $App | Out-String)
+            if ($LASTEXITCODE -eq 0 -and $state -match 'STATE\s*:\s*4\s') { break }
+            if ((Get-Date) -gt $deadline) { $problems.Add("service '$App' is not RUNNING after 90 s: $($state.Trim())"); break }
+            Start-Sleep -Seconds 3
+          }
+          $svc = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\${App}" -ErrorAction SilentlyContinue
+          if (-not $svc) {
+            $problems.Add("service '$App' is not registered")
+          } else {
+            if ($svc.ImagePath -ne "`"$exe`" --service") { $problems.Add("service ImagePath is '$($svc.ImagePath)'") }
+            if ($svc.Start -ne 2) { $problems.Add("service start type is $($svc.Start), expected 2 (automatic)") }
+          }
+
+          if ($problems.Count -gt 0) { throw ("Silent install verification failed:`n - " + ($problems -join "`n - ")) }
+          Write-Host "Silent install verified: $exe, service '$App' RUNNING."
+          exit 0
+
+      - name: Smoke test - version, unattended password, ID, server options
+        id: smoke_verify
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
+          $dir = Join-Path $env:ProgramFiles $App
+          $exe = Join-Path $dir "${App}.exe"   # IPC commands only work from the installed exe
+          $denied = 'Installation and administrative privileges required!'
+
+          $v = (& $exe --version | Out-String).Trim()
+          if ($v -cne $env:VERSION) { throw "Installed ${App}.exe reports version '$v', expected '${env:VERSION}'." }
+
+          # Unattended password. No fallback path: 'Done!' means the SYSTEM "--server" process took it over IPC.
+          $pw = 'Sm0ke' + [guid]::NewGuid().ToString('N').Substring(0, 16)
+          Write-Host "::add-mask::$pw"
+          $out = ''
+          $ok = $false
+          for ($i = 1; $i -le 18; $i++) {
+            $out = (& $exe --password $pw | Out-String).Trim()
+            if ($out -ceq 'Done!') { $ok = $true; break }
+            if ($out -match 'Host security update succeeded') { Write-Host "::warning::--password: $out"; $ok = $true; break }
+            if ($out -ceq $denied -or $out -match 'disabled!$') { break }
+            Write-Host "--password attempt ${i}/18 printed '$out'; the service IPC may not be up yet."
+            Start-Sleep -Seconds 5
+          }
+          if (-not $ok) { throw "--password did not succeed; last output: '$out'." }
+          Write-Host 'Unattended password accepted by the service.'
+
+          try {
+            $svcCfg = @(
+              (Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Roaming\${App}\config\${App}.toml"),
+              (Join-Path $env:SystemRoot "System32\config\systemprofile\AppData\Roaming\${App}\config\${App}.toml")) |
+              Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $svcCfg) {
+              Write-Host '::warning::Service config file not found; on-disk password check skipped.'
+            } elseif (Select-String -LiteralPath $svcCfg -Pattern '^password\s*=\s*[''"].+[''"]' -Quiet) {
+              Write-Host 'The service config holds a stored password.'
+            } else {
+              Write-Host '::warning::The service config has no stored password line.'
+            }
+          } catch {
+            Write-Host '::warning::Could not read the service config; on-disk password check skipped.'
+          }
+
+          $id = (& $exe --get-id | Out-String).Trim()
+          if ($id -notmatch '^\S+$') { throw "--get-id printed '$id'." }
+          Write-Host "Device ID: $id"
+          "device_id=$id" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Effective server options. custom.txt overrides are memory-only, so --option is the only way to read them.
+          $cfg = $null
+          try {
+            $raw = [Convert]::FromBase64String((Get-Content -LiteralPath (Join-Path $dir 'custom.txt') -Raw).Trim())
+            $cfg = [Text.Encoding]::UTF8.GetString($raw, 64, $raw.Length - 64) | ConvertFrom-Json
+          } catch {
+            Write-Host '::warning::Could not decode the installed custom.txt; server options are only checked for being non-empty.'
+          }
+          foreach ($name in $(if ($env:SMOKE_STOCK -eq '1') { @() } else { @('custom-rendezvous-server', 'key') })) {
+            $actual = (& $exe --option $name | Out-String).Trim()
+            if ($actual -ceq $denied -or $actual -match 'disabled!$') { throw "--option $name was refused: $actual" }
+            if (-not $actual) { throw "--option $name is empty: the custom.txt server settings are not in effect." }
+            Write-Host "::add-mask::$actual"
+            $expected = ''
+            if ($cfg) {
+              foreach ($section in 'override-settings', 'default-settings') {
+                foreach ($n in @($name, $name.Replace('-', '_'))) {
+                  if (-not $expected -and $cfg.$section -and $cfg.$section.PSObject.Properties[$n]) { $expected = [string]$cfg.$section.$n }
+                }
+              }
+            }
+            if ($expected) {
+              Write-Host "::add-mask::$expected"
+              if ($actual -cne $expected) { throw "--option $name does not match the value in custom.txt." }
+              Write-Host "$name matches custom.txt (value masked)."
+            } else {
+              Write-Host "$name is set (value masked); custom.txt has no entry to compare against."
+            }
+          }
+          exit 0
+
+      - name: Smoke test - dump diagnostics
+        if: ${{ failure() && (steps.smoke_install.outcome == 'failure' || steps.smoke_verify.outcome == 'failure') }}
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
+          $dir = Join-Path $env:ProgramFiles $App
+
+          # Server logs contain the rendezvous host: mask server values before anything is printed (best effort).
+          foreach ($txt in @((Join-Path $dir 'custom.txt'), '.\rustdesk\custom.txt')) {
+            try {
+              $raw = [Convert]::FromBase64String((Get-Content -LiteralPath $txt -Raw -ErrorAction Stop).Trim())
+              $cfg = [Text.Encoding]::UTF8.GetString($raw, 64, $raw.Length - 64) | ConvertFrom-Json
+              foreach ($section in 'override-settings', 'default-settings') {
+                if ($cfg.$section) {
+                  foreach ($prop in $cfg.$section.PSObject.Properties) {
+                    $val = [string]$prop.Value
+                    if ($prop.Name -match 'server|key' -and $val.Length -ge 4) {
+                      Write-Host "::add-mask::$val"
+                      if ($val -match '^(?:\w+://)?([^:/]{4,})') { Write-Host "::add-mask::$($Matches[1])" }
+                    }
+                  }
+                }
+              }
+            } catch { }
+          }
+
+          Write-Host '::group::service, registry, processes, sessions'
+          & sc.exe query $App
+          & sc.exe qc $App
+          & reg.exe query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$App"
+          Get-CimInstance Win32_Process -Filter "Name LIKE '${App}%'" |
+            Select-Object ProcessId, ParentProcessId, SessionId, CommandLine | Format-List | Out-String -Width 300 | Write-Host
+          & qwinsta.exe
+          Write-Host '::endgroup::'
+
+          Write-Host '::group::files'
+          foreach ($d in @($dir, (Join-Path $env:LOCALAPPDATA $App.ToLowerInvariant()), (Join-Path $env:PUBLIC 'Desktop'))) {
+            Write-Host "--- $d"
+            Get-ChildItem -LiteralPath $d -ErrorAction SilentlyContinue | Select-Object Mode, Length, Name |
+              Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+          }
+          Write-Host '--- leftovers of the elevated install script'
+          Get-ChildItem -Path (Join-Path $env:SystemRoot 'Temp') -Filter 'rustdesk-install-*' -ErrorAction SilentlyContinue |
+            Select-Object FullName, LastWriteTime | Out-String -Width 200 | Write-Host
+          Write-Host '::endgroup::'
+
+          Write-Host '::group::Service Control Manager events (last 30 min)'
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 40 -ErrorAction SilentlyContinue |
+            Format-List TimeCreated, Id, Message | Out-String -Width 300 | Write-Host
+          Write-Host '::endgroup::'
+
+          Write-Host '::group::Application crash events (last 30 min)'
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddMinutes(-30) } -MaxEvents 2000 -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProviderName -in 'Application Error', 'Windows Error Reporting', 'Application Hang' } | Select-Object -First 6 |
+            Format-List TimeCreated, ProviderName, Id, Message | Out-String -Width 300 | Write-Host
+          Write-Host '::endgroup::'
+
+          Write-Host '::group::server process lifetime'
+          foreach ($n in 1..6) {
+            $procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE '${App}%'" | Where-Object { $_.CommandLine -match '--server' })
+            Write-Host ("{0:HH:mm:ss} --server processes: {1}" -f (Get-Date), (($procs | ForEach-Object { "pid=$($_.ProcessId) session=$($_.SessionId) started=$($_.CreationDate.ToString('HH:mm:ss'))" }) -join '; '))
+            Start-Sleep -Seconds 2
+          }
+          Write-Host '::endgroup::'
+
+          # Logs only. Do not print the *.toml config files: they hold the key pair and the password hash.
+          $roots = @(
+            (Join-Path $env:APPDATA "$App\log"),
+            (Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Roaming\$App\log"),
+            (Join-Path $env:SystemRoot "System32\config\systemprofile\AppData\Roaming\$App\log"))
+          foreach ($root in $roots) {
+            if (-not (Test-Path -LiteralPath $root)) { Write-Host "no log directory: $root"; continue }
+            Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object LastWriteTime | Select-Object -Last 8 | ForEach-Object {
+              Write-Host "::group::$($_.FullName)"
+              Get-Content -LiteralPath $_.FullName -Tail 300
+              Write-Host '::endgroup::'
+            }
+          }
+          exit 0
+
+      - name: Smoke test - silent uninstall
+        if: ${{ always() }}
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $App = if ($env:SMOKE_APP) { $env:SMOKE_APP } else { 'EasyRemote' }
+          $dir = Join-Path $env:ProgramFiles $App
+          $exe = Join-Path $dir "${App}.exe"
+          $uninstKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\${App}"
+          $trayLnk = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Startup\${App} Tray.lnk"
+          if (-not (Test-Path -LiteralPath $exe)) { Write-Host "$exe is not present; nothing to uninstall."; exit 0 }
+
+          # The uninstall script kills every EasyRemote.exe, including this caller, so poll the end state instead.
+          Start-Process -FilePath $exe -ArgumentList '--uninstall'
+          $deadline = (Get-Date).AddSeconds(240)
+          while ($true) {
+            $null = & sc.exe query $App
+            $left = @()
+            if ($LASTEXITCODE -ne 1060) { $left += "service (sc query exit code $LASTEXITCODE)" }
+            if (Test-Path -LiteralPath $uninstKey) { $left += 'uninstall registry key' }
+            if (Test-Path -LiteralPath $dir) { $left += 'install directory' }
+            if (Test-Path -LiteralPath $trayLnk) { $left += 'startup tray shortcut' }
+            if ($left.Count -eq 0) { break }
+            if ((Get-Date) -gt $deadline) { throw "Uninstall did not finish within 240 s; still present: $($left -join ', ')." }
+            Start-Sleep -Seconds 3
+          }
+          Write-Host 'Silent uninstall finished: service, registry key, install directory and tray shortcut are gone.'
+          exit 0

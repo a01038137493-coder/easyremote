@@ -1227,6 +1227,19 @@ pub fn get_app_name() -> String {
     hbb_common::config::APP_NAME.read().unwrap().clone()
 }
 
+// The app name must stay ASCII (see `validate_install_app_name`), so a localized
+// name for window titles and shortcuts comes from this separate hard setting.
+#[inline]
+pub fn get_display_name() -> String {
+    hbb_common::config::HARD_SETTINGS
+        .read()
+        .unwrap()
+        .get("app-display-name")
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .unwrap_or_else(get_app_name)
+}
+
 #[inline]
 pub fn is_rustdesk() -> bool {
     hbb_common::config::APP_NAME.read().unwrap().eq("RustDesk")

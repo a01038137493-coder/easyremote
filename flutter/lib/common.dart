@@ -3061,7 +3061,7 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  final name = appDisplayName;
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
@@ -4230,6 +4230,15 @@ String get appName {
     _appName = bind.mainGetAppNameSync();
   }
   return _appName;
+}
+
+String _appDisplayName = '';
+String get appDisplayName {
+  if (_appDisplayName.isEmpty) {
+    final name = bind.mainGetHardOption(key: 'app-display-name');
+    _appDisplayName = name.isEmpty ? bind.mainGetAppNameSync() : name;
+  }
+  return _appDisplayName;
 }
 
 String getConnectionText(bool secure, bool direct, String streamType) {

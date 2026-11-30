@@ -1797,6 +1797,7 @@ reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
 {uninstall_shortcut_commands}
 {tray_shortcuts}
 {shortcuts}
+{display_name_commands}
 copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 {dels}
 {import_config}
@@ -1811,6 +1812,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         dels = if debug { "" } else { &dels },
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         import_config = get_import_config(&exe),
+        display_name_commands = display_name_install_commands(&subkey, &start_menu, options),
     );
     run_cmds(
         InstallCommands {
@@ -1903,12 +1905,73 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     if exist \"{path}\" rd /s /q \"{path}\"
     if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
     if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
+    {display_name_uninstall}
     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
     ",
         before_uninstall=get_before_uninstall(kill_self)?,
         uninstall_amyuni_idd=get_uninstall_amyuni_idd(),
         app_name = crate::get_app_name(),
+        display_name_uninstall = display_name_uninstall_commands(),
     ))
+}
+
+// Text from a custom client's hard settings that is safe to put inside a quoted
+// argument of the installer script, or `None` to keep the default.
+fn install_text_setting(key: &str) -> Option<String> {
+    let value = config::HARD_SETTINGS.read().unwrap().get(key).cloned()?;
+    if value.is_empty()
+        || validate_install_value(&value).is_err()
+        || value.contains(['\\', '/', ':', '*', '?', '&', '^'])
+        || value.trim() != value
+        || value.ends_with('.')
+    {
+        log::warn!("Ignoring the custom client setting {key}: unsafe for installer scripts");
+        return None;
+    }
+    Some(value)
+}
+
+fn install_display_name() -> Option<String> {
+    install_text_setting("app-display-name").filter(|name| *name != crate::get_app_name())
+}
+
+// Runs after the default shortcuts and registry values are written, so it only
+// renames the visible shortcuts and overrides the two display values.
+fn display_name_install_commands(subkey: &str, start_menu: &str, options: &str) -> String {
+    let mut commands = String::new();
+    if let Some(publisher) = install_text_setting("app-publisher") {
+        commands.push_str(&format!(
+            "reg add {subkey} /f /v Publisher /t REG_SZ /d \"{publisher}\"\r\n"
+        ));
+    }
+    let Some(display_name) = install_display_name() else {
+        return commands;
+    };
+    let app_name = crate::get_app_name();
+    commands.push_str(&format!(
+        "reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{display_name}\"\r\n"
+    ));
+    if options.contains("desktopicon") {
+        commands.push_str(&format!(
+            "move /Y \"%PUBLIC%\\Desktop\\{app_name}.lnk\" \"%PUBLIC%\\Desktop\\{display_name}.lnk\"\r\n"
+        ));
+    }
+    if options.contains("startmenu") {
+        commands.push_str(&format!(
+            "move /Y \"{start_menu}\\{app_name}.lnk\" \"{start_menu}\\{display_name}.lnk\"\r\n"
+        ));
+    }
+    commands
+}
+
+fn display_name_uninstall_commands() -> String {
+    install_display_name()
+        .map(|display_name| {
+            format!(
+                "if exist \"%PUBLIC%\\Desktop\\{display_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{display_name}.lnk\""
+            )
+        })
+        .unwrap_or_default()
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {

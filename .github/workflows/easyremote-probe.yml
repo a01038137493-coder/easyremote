@@ -1,0 +1,159 @@
+# 임시 조사용: 설정 파일을 바꿔 가며 --server 프로세스가 왜 바로 끝나는지 본다.
+name: Probe EasyRemote server exit
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Build run whose installer is probed
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VERSION: "1.5.3"
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Get the installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          mkdir -p SignOutput dl
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name easyremote-windows-x86_64 --dir ./dl
+          for f in ./dl/*.enc; do
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -pass env:ARTIFACT_PASSWORD \
+              -in "$f" -out "./SignOutput/$(basename "${f%.enc}")"
+          done
+          (cd SignOutput && sha256sum -c ../dl/SHA256SUMS)
+
+      - name: Silent install
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $App = 'EasyRemote'
+          $installer = (Get-Item -LiteralPath ".\SignOutput\${App}-${env:VERSION}-x86_64.exe").FullName
+          $p = Start-Process -FilePath $installer -ArgumentList '--silent-install' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) { throw 'self-extractor did not exit' }
+          $deadline = (Get-Date).AddSeconds(420)
+          while ($true) {
+            $state = (& sc.exe query $App | Out-String)
+            if ($LASTEXITCODE -eq 0 -and $state -match 'STATE\s*:\s*4\s') { break }
+            if ((Get-Date) -gt $deadline) { throw "service not running: $state" }
+            Start-Sleep -Seconds 3
+          }
+          Write-Host 'installed and service running'
+          exit 0
+
+      - name: Run the server with different custom.txt variants
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $App = 'EasyRemote'
+          $dir = Join-Path $env:ProgramFiles $App
+          $exe = Join-Path $dir "${App}.exe"
+          $custom = Join-Path $dir 'custom.txt'
+          & sc.exe stop $App | Out-Null
+          Start-Sleep -Seconds 5
+          Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          $orig = (Get-Content -LiteralPath $custom -Raw).Trim()
+          try {
+            $raw = [Convert]::FromBase64String($orig)
+            $cfg = [Text.Encoding]::UTF8.GetString($raw, 64, $raw.Length - 64) | ConvertFrom-Json
+            foreach ($prop in $cfg.'override-settings'.PSObject.Properties) {
+              $val = [string]$prop.Value
+              if ($prop.Name -match 'server|key' -and $val.Length -ge 4) { Write-Host "::add-mask::$val" }
+            }
+          } catch { Write-Host 'could not decode the installed custom.txt' }
+
+          $variants = [ordered]@{
+            'V3_real_config'               = $orig
+            'V1_name_only'                 = 'c76OegP3t6dzg1Ejg5gRPspeP8hZyixAF6LIybGqKpVzou6EBVsLi1d1dYIroZKqIeIsKir2GZUutBtKTRytCHsiYXBwLW5hbWUiOiJFYXN5UmVtb3RlIn0='
+            'V2_name_dummy_server_override' = 'v2g9DKFU1foZR3QNMFp5xqPMkS8IcQYNCRb72P53SNMatQ9GLbN9yTZ0uCObThMmY6VaBkoaOE8uGDisILT8BnsiYXBwLW5hbWUiOiJFYXN5UmVtb3RlIiwib3ZlcnJpZGUtc2V0dGluZ3MiOnsiY3VzdG9tLXJlbmRlenZvdXMtc2VydmVyIjoiMTkyLjAuMi4xMCIsImtleSI6IkJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2M9In19'
+            'V4_name_dummy_server_default' = 'QGRmFMN4cBSDKF8WodaqxfrphHiy8n17ca4GRBKRQhju/epo7nL5+e4i/acD8J78ZsZSt0Xhuf0PTosjXWrDCHsiYXBwLW5hbWUiOiJFYXN5UmVtb3RlIiwiZGVmYXVsdC1zZXR0aW5ncyI6eyJjdXN0b20tcmVuZGV6dm91cy1zZXJ2ZXIiOiIxOTIuMC4yLjEwIiwia2V5IjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Yz0ifX0='
+            'V5_name_dummy_host_only'      = '61LwsW/iZ4OJPqjYODILx9BFx8KG3CFI1C6OUtPMjtW/QBnLfsaJ6RISS+tF5K2GXHKlR1k4dXryHM++GC+9C3siYXBwLW5hbWUiOiJFYXN5UmVtb3RlIiwib3ZlcnJpZGUtc2V0dGluZ3MiOnsiY3VzdG9tLXJlbmRlenZvdXMtc2VydmVyIjoiMTkyLjAuMi4xMCJ9fQ=='
+            'V0_no_custom_txt'             = $null
+            'V3_real_config_again'         = $orig
+          }
+          foreach ($label in $variants.Keys) {
+            $value = $variants[$label]
+            if ($null -eq $value) {
+              Remove-Item -LiteralPath $custom -Force -ErrorAction SilentlyContinue
+            } else {
+              [IO.File]::WriteAllText($custom, $value, [Text.Encoding]::ASCII)
+            }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process -FilePath $exe -ArgumentList '--server' -PassThru
+            $null = $p.Handle
+            if ($p.WaitForExit(12000)) {
+              Write-Host ("RESULT {0}: exited after {1} ms with code 0x{2:X8}" -f $label, $sw.ElapsedMilliseconds, $p.ExitCode)
+            } else {
+              Write-Host ("RESULT {0}: still running after 12 s" -f $label)
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 1
+            Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            foreach ($name in $App, 'RustDesk') {
+              $log = Join-Path $env:APPDATA "$name\log\server"
+              $latest = Get-ChildItem -LiteralPath $log -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+              if ($latest -and $latest.LastWriteTime -gt (Get-Date).AddSeconds(-20)) {
+                Write-Host "  last log lines ($($latest.FullName)):"
+                Get-Content -LiteralPath $latest.FullName -Tail 4 | ForEach-Object { Write-Host ("    " + $_.Substring(0, [Math]::Min(210, $_.Length))) }
+              }
+            }
+            Start-Sleep -Seconds 1
+          }
+          [IO.File]::WriteAllText($custom, $orig, [Text.Encoding]::ASCII)
+          exit 0
+
+      - name: Stack at process exit (cdb)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $App = 'EasyRemote'
+          $exe = Join-Path (Join-Path $env:ProgramFiles $App) "${App}.exe"
+          $cdb = @(
+            'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe',
+            'C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $cdb) {
+            Write-Host 'cdb.exe is not installed on this runner'
+            Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' -ErrorAction SilentlyContinue | Select-Object Name | Out-String | Write-Host
+            exit 0
+          }
+          $script = Join-Path $env:RUNNER_TEMP 'cdb-script.txt'
+          $out = Join-Path $env:RUNNER_TEMP 'cdb-out.txt'
+          [IO.File]::WriteAllText($script, "bp ntdll!RtlExitUserProcess `"kn 60; q`"`r`ng`r`n", [Text.Encoding]::ASCII)
+          $env:_NT_SYMBOL_PATH = ''
+          $p = Start-Process -FilePath $cdb -ArgumentList @('-G', '-cf', "`"$script`"", "`"$exe`"", '--server') -PassThru -RedirectStandardOutput $out -NoNewWindow
+          $null = $p.Handle
+          if (-not $p.WaitForExit(90000)) {
+            Write-Host 'cdb timed out (the process did not exit under the debugger)'
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+          Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $out -ErrorAction SilentlyContinue | Select-Object -Last 110 | ForEach-Object { Write-Host $_ }
+          exit 0
+
+      - name: Uninstall
+        if: ${{ always() }}
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $App = 'EasyRemote'
+          $exe = Join-Path (Join-Path $env:ProgramFiles $App) "${App}.exe"
+          if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ArgumentList '--uninstall'; Start-Sleep -Seconds 40 }
+          exit 0

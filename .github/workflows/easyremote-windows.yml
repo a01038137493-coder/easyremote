@@ -332,6 +332,11 @@ jobs:
         run: |
           mv ./rustdesk/rustdesk.exe ./rustdesk/EasyRemote.exe
           printf '%s' "$CUSTOM_TXT" > ./rustdesk/custom.txt
+          # printer_driver_adapter.dll is a prebuilt closed-source component. In a custom
+          # client it calls ExitProcess from its own thread, which kills the server process,
+          # so the optional remote printer feature is left out of this build.
+          rm -f ./rustdesk/printer_driver_adapter.dll
+          rm -rf ./rustdesk/drivers/RustDeskPrinterDriver
           ls ./rustdesk
 
       - name: Build self-extracted executable

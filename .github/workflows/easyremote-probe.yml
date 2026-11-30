@@ -56,7 +56,7 @@ jobs:
           Write-Host 'installed and service running'
           exit 0
 
-      - name: Run the server with different custom.txt variants
+      - name: Remove the printer adapter and check that the server stays up
         shell: pwsh
         timeout-minutes: 10
         run: |
@@ -64,14 +64,8 @@ jobs:
           $App = 'EasyRemote'
           $dir = Join-Path $env:ProgramFiles $App
           $exe = Join-Path $dir "${App}.exe"
-          $custom = Join-Path $dir 'custom.txt'
-          & sc.exe stop $App | Out-Null
-          Start-Sleep -Seconds 5
-          Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 1
-          $orig = (Get-Content -LiteralPath $custom -Raw).Trim()
           try {
-            $raw = [Convert]::FromBase64String($orig)
+            $raw = [Convert]::FromBase64String((Get-Content -LiteralPath (Join-Path $dir 'custom.txt') -Raw).Trim())
             $cfg = [Text.Encoding]::UTF8.GetString($raw, 64, $raw.Length - 64) | ConvertFrom-Json
             foreach ($prop in $cfg.'override-settings'.PSObject.Properties) {
               $val = [string]$prop.Value
@@ -79,73 +73,45 @@ jobs:
             }
           } catch { Write-Host 'could not decode the installed custom.txt' }
 
-          $variants = [ordered]@{
-            'V3_real_config'               = $orig
-            'V1_name_only'                 = 'c76OegP3t6dzg1Ejg5gRPspeP8hZyixAF6LIybGqKpVzou6EBVsLi1d1dYIroZKqIeIsKir2GZUutBtKTRytCHsiYXBwLW5hbWUiOiJFYXN5UmVtb3RlIn0='
-            'V2_name_dummy_server_override' = 'v2g9DKFU1foZR3QNMFp5xqPMkS8IcQYNCRb72P53SNMatQ9GLbN9yTZ0uCObThMmY6VaBkoaOE8uGDisILT8BnsiYXBwLW5hbWUiOiJFYXN5UmVtb3RlIiwib3ZlcnJpZGUtc2V0dGluZ3MiOnsiY3VzdG9tLXJlbmRlenZvdXMtc2VydmVyIjoiMTkyLjAuMi4xMCIsImtleSI6IkJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2M9In19'
-            'V4_name_dummy_server_default' = 'QGRmFMN4cBSDKF8WodaqxfrphHiy8n17ca4GRBKRQhju/epo7nL5+e4i/acD8J78ZsZSt0Xhuf0PTosjXWrDCHsiYXBwLW5hbWUiOiJFYXN5UmVtb3RlIiwiZGVmYXVsdC1zZXR0aW5ncyI6eyJjdXN0b20tcmVuZGV6dm91cy1zZXJ2ZXIiOiIxOTIuMC4yLjEwIiwia2V5IjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Yz0ifX0='
-            'V5_name_dummy_host_only'      = '61LwsW/iZ4OJPqjYODILx9BFx8KG3CFI1C6OUtPMjtW/QBnLfsaJ6RISS+tF5K2GXHKlR1k4dXryHM++GC+9C3siYXBwLW5hbWUiOiJFYXN5UmVtb3RlIiwib3ZlcnJpZGUtc2V0dGluZ3MiOnsiY3VzdG9tLXJlbmRlenZvdXMtc2VydmVyIjoiMTkyLjAuMi4xMCJ9fQ=='
-            'V0_no_custom_txt'             = $null
-            'V3_real_config_again'         = $orig
-          }
-          foreach ($label in $variants.Keys) {
-            $value = $variants[$label]
-            if ($null -eq $value) {
-              Remove-Item -LiteralPath $custom -Force -ErrorAction SilentlyContinue
-            } else {
-              [IO.File]::WriteAllText($custom, $value, [Text.Encoding]::ASCII)
-            }
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $p = Start-Process -FilePath $exe -ArgumentList '--server' -PassThru
-            $null = $p.Handle
-            if ($p.WaitForExit(12000)) {
-              Write-Host ("RESULT {0}: exited after {1} ms with code 0x{2:X8}" -f $label, $sw.ElapsedMilliseconds, $p.ExitCode)
-            } else {
-              Write-Host ("RESULT {0}: still running after 12 s" -f $label)
-              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            }
-            Start-Sleep -Seconds 1
-            Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            foreach ($name in $App, 'RustDesk') {
-              $log = Join-Path $env:APPDATA "$name\log\server"
-              $latest = Get-ChildItem -LiteralPath $log -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
-              if ($latest -and $latest.LastWriteTime -gt (Get-Date).AddSeconds(-20)) {
-                Write-Host "  last log lines ($($latest.FullName)):"
-                Get-Content -LiteralPath $latest.FullName -Tail 4 | ForEach-Object { Write-Host ("    " + $_.Substring(0, [Math]::Min(210, $_.Length))) }
-              }
-            }
-            Start-Sleep -Seconds 1
-          }
-          [IO.File]::WriteAllText($custom, $orig, [Text.Encoding]::ASCII)
-          exit 0
-
-      - name: Stack at process exit (cdb)
-        shell: pwsh
-        timeout-minutes: 6
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $App = 'EasyRemote'
-          $exe = Join-Path (Join-Path $env:ProgramFiles $App) "${App}.exe"
-          $cdb = @(
-            'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe',
-            'C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $cdb) {
-            Write-Host 'cdb.exe is not installed on this runner'
-            Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' -ErrorAction SilentlyContinue | Select-Object Name | Out-String | Write-Host
-            exit 0
-          }
-          $script = Join-Path $env:RUNNER_TEMP 'cdb-script.txt'
-          $out = Join-Path $env:RUNNER_TEMP 'cdb-out.txt'
-          [IO.File]::WriteAllText($script, "bp ntdll!RtlExitUserProcess `"kn 60; q`"`r`ng`r`n", [Text.Encoding]::ASCII)
-          $env:_NT_SYMBOL_PATH = ''
-          $p = Start-Process -FilePath $cdb -ArgumentList @('-G', '-cf', "`"$script`"", "`"$exe`"", '--server') -PassThru -RedirectStandardOutput $out -NoNewWindow
-          $null = $p.Handle
-          if (-not $p.WaitForExit(90000)) {
-            Write-Host 'cdb timed out (the process did not exit under the debugger)'
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-          }
+          & sc.exe stop $App | Out-Null
+          Start-Sleep -Seconds 5
           Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          Get-Content -LiteralPath $out -ErrorAction SilentlyContinue | Select-Object -Last 110 | ForEach-Object { Write-Host $_ }
+          Start-Sleep -Seconds 1
+          Remove-Item -LiteralPath (Join-Path $dir 'printer_driver_adapter.dll') -Force
+          Remove-Item -LiteralPath (Join-Path $dir 'drivers\RustDeskPrinterDriver') -Recurse -Force -ErrorAction SilentlyContinue
+          & sc.exe start $App | Out-Null
+          Start-Sleep -Seconds 6
+
+          $seen = @()
+          foreach ($n in 1..8) {
+            $procs = @(Get-CimInstance Win32_Process -Filter "Name='${App}.exe'" | Where-Object { $_.CommandLine -match '--server' })
+            $seen += @($procs | ForEach-Object { $_.ProcessId })
+            Write-Host ("{0:HH:mm:ss} --server pids: {1}" -f (Get-Date), (($procs | ForEach-Object { $_.ProcessId }) -join ','))
+            Start-Sleep -Seconds 2
+          }
+          $unique = @($seen | Select-Object -Unique)
+          $stable = ($unique.Count -eq 1)
+          Write-Host "RESULT server process stable: $stable (distinct pids: $($unique.Count))"
+
+          $pw = 'Pr0be' + [guid]::NewGuid().ToString('N').Substring(0, 16)
+          Write-Host "::add-mask::$pw"
+          $out = (& $exe --password $pw | Out-String).Trim()
+          Write-Host "RESULT --password: $out"
+          $id = (& $exe --get-id | Out-String).Trim()
+          Write-Host "RESULT device id: $id"
+          foreach ($name in 'custom-rendezvous-server', 'key') {
+            $v = (& $exe --option $name | Out-String).Trim()
+            if ($v) { Write-Host "::add-mask::$v" }
+            Write-Host "RESULT option $name is set: $([bool]$v)"
+          }
+          Start-Sleep -Seconds 25
+          $log = Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Roaming\${App}\log\server"
+          $latest = Get-ChildItem -LiteralPath $log -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1
+          if ($latest) {
+            Write-Host "--- $($latest.FullName)"
+            Get-Content -LiteralPath $latest.FullName -Tail 25 | ForEach-Object { Write-Host ($_.Substring(0, [Math]::Min(220, $_.Length))) }
+          }
+          if (-not $stable -or $out -cne 'Done!') { exit 1 }
           exit 0
 
       - name: Uninstall

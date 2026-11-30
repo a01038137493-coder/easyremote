@@ -637,6 +637,28 @@ jobs:
           }
           Write-Host '::endgroup::'
 
+          # The release build aborts on panic without logging it, so run the server once by hand and capture stderr.
+          Write-Host '::group::manual --server probe'
+          & sc.exe stop $App | Out-Null
+          Start-Sleep -Seconds 4
+          Get-Process -Name $App -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          $errFile = Join-Path $env:RUNNER_TEMP 'server-stderr.txt'
+          $outFile = Join-Path $env:RUNNER_TEMP 'server-stdout.txt'
+          $probe = Start-Process -FilePath (Join-Path $dir "${App}.exe") -ArgumentList '--server' -PassThru -RedirectStandardError $errFile -RedirectStandardOutput $outFile
+          $null = $probe.Handle
+          if ($probe.WaitForExit(20000)) {
+            Write-Host ("--server started by hand exited with code 0x{0:X8}" -f $probe.ExitCode)
+          } else {
+            Write-Host '--server started by hand is still running after 20 s'
+            Stop-Process -Id $probe.Id -Force -ErrorAction SilentlyContinue
+          }
+          Write-Host '--- stderr'
+          Get-Content -LiteralPath $errFile -ErrorAction SilentlyContinue | Select-Object -First 60 | Write-Host
+          Write-Host '--- stdout'
+          Get-Content -LiteralPath $outFile -ErrorAction SilentlyContinue | Select-Object -First 20 | Write-Host
+          Write-Host '::endgroup::'
+
           # Logs only. Do not print the *.toml config files: they hold the key pair and the password hash.
           $roots = @(
             (Join-Path $env:APPDATA "$App\log"),

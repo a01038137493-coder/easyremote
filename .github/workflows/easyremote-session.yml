@@ -1,0 +1,134 @@
+# 실제 원격 접속 시험: 러너에 설치한 뒤, 소유자 쪽 컴퓨터에서 들어오는 접속을 기다린다.
+# 공개 로그에 주소·ID·이름이 남지 않도록 로그는 소스 위치 꼬리표만 출력한다.
+name: Session test for an EasyRemote installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Build run whose installer is tested
+        required: true
+        type: string
+      wait-seconds:
+        description: How long to wait for the incoming connection
+        required: false
+        type: string
+        default: "480"
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  VERSION: "1.5.3"
+
+jobs:
+  session:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - name: Get the installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          ARTIFACT_PASSWORD: ${{ secrets.ARTIFACT_PASSWORD }}
+        run: |
+          mkdir -p SignOutput dl
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name easyremote-windows-x86_64 --dir ./dl
+          for f in ./dl/*.enc; do
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 -pass env:ARTIFACT_PASSWORD \
+              -in "$f" -out "./SignOutput/$(basename "${f%.enc}")"
+          done
+          (cd SignOutput && sha256sum -c ../dl/SHA256SUMS)
+
+      - name: Silent install
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $App = 'EasyRemote'
+          $installer = (Get-Item -LiteralPath ".\SignOutput\${App}-${env:VERSION}-x86_64.exe").FullName
+          $p = Start-Process -FilePath $installer -ArgumentList '--silent-install' -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(240000)) { throw 'self-extractor did not exit' }
+          $deadline = (Get-Date).AddSeconds(420)
+          while ($true) {
+            $state = (& sc.exe query $App | Out-String)
+            if ($LASTEXITCODE -eq 0 -and $state -match 'STATE\s*:\s*4\s') { break }
+            if ((Get-Date) -gt $deadline) { throw "service not running: $state" }
+            Start-Sleep -Seconds 3
+          }
+          Write-Host 'installed and service running'
+          exit 0
+
+      - name: Set the password and wait for an incoming connection
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          SESSION_PASSWORD: ${{ secrets.SESSION_PASSWORD }}
+          WAIT_SECONDS: ${{ inputs.wait-seconds }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $App = 'EasyRemote'
+          $dir = Join-Path $env:ProgramFiles $App
+          $exe = Join-Path $dir "${App}.exe"
+          if (-not $env:SESSION_PASSWORD) { Write-Host '::error::SESSION_PASSWORD secret is missing'; exit 1 }
+
+          $ok = $false
+          foreach ($i in 1..18) {
+            $out = (& $exe --password $env:SESSION_PASSWORD | Out-String).Trim()
+            if ($out -ceq 'Done!') { $ok = $true; break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $ok) { Write-Host '::error::--password was not accepted'; exit 1 }
+          Write-Host 'RESULT password set'
+
+          $logRoot = Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Roaming\${App}\log"
+          $serverLogs = Join-Path $logRoot 'server'
+          $deadline = (Get-Date).AddSeconds([int]$env:WAIT_SECONDS)
+          $found = $false
+          while ((Get-Date) -lt $deadline) {
+            $hit = Get-ChildItem -LiteralPath $serverLogs -File -ErrorAction SilentlyContinue |
+              ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern 'Connection opened from' -SimpleMatch } | Select-Object -First 1
+            if ($hit) { $found = $true; break }
+            Start-Sleep -Seconds 5
+          }
+          Write-Host "RESULT incoming connection seen: $found"
+          if ($found) { Start-Sleep -Seconds 50 }
+
+          # Report only where each log line came from (level + source location), never its text:
+          # the text holds the peer's address, ID and name.
+          $tagOf = { param($line) if ($line -match '^\[[^\]]+\]\s+(\w+)\s+\[([^\]]+)\]') { "$($Matches[1]) $($Matches[2])" } }
+          foreach ($sub in 'server', 'cm') {
+            $folder = Join-Path $logRoot $sub
+            $files = Get-ChildItem -LiteralPath $folder -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime
+            foreach ($f in $files) {
+              $lines = Get-Content -LiteralPath $f.FullName
+              $start = 0
+              for ($n = 0; $n -lt $lines.Count; $n++) { if ($lines[$n] -match 'Connection opened from') { $start = $n; break } }
+              if ($sub -eq 'server' -and $start -eq 0 -and -not ($lines -match 'Connection opened from')) { continue }
+              Write-Host "--- $sub log: $($f.Name) (lines from the connection onward)"
+              $tags = $lines[$start..($lines.Count - 1)] | ForEach-Object { & $tagOf $_ } | Where-Object { $_ }
+              $tags | Group-Object | Sort-Object Count -Descending | Select-Object -First 45 |
+                ForEach-Object { Write-Host ("  {0,4} x {1}" -f $_.Count, $_.Name) }
+            }
+          }
+          $closed = Get-ChildItem -LiteralPath $serverLogs -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern 'Connection closed: (.*)$' } |
+            ForEach-Object { $_.Matches[0].Groups[1].Value } | Select-Object -Unique
+          Write-Host "RESULT close reasons: $(($closed | ForEach-Object { '[' + ($_ -replace '[0-9]', '#') + ']' }) -join ' ')"
+          $procs = @(Get-CimInstance Win32_Process -Filter "Name='${App}.exe'" | ForEach-Object { ($_.CommandLine -replace '^".*?"\s*', '') })
+          Write-Host "RESULT processes: $($procs -join ' | ')"
+          if (-not $found) { exit 1 }
+          exit 0
+
+      - name: Uninstall
+        if: ${{ always() }}
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $App = 'EasyRemote'
+          $exe = Join-Path (Join-Path $env:ProgramFiles $App) "${App}.exe"
+          if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ArgumentList '--uninstall'; Start-Sleep -Seconds 40 }
+          exit 0

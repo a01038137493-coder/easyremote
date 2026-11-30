@@ -14,6 +14,11 @@ on:
         required: false
         type: string
         default: "480"
+      hold-seconds:
+        description: How long to keep the session open once the connection arrives (ends early when it closes)
+        required: false
+        type: string
+        default: "50"
 
 permissions:
   actions: read
@@ -25,7 +30,7 @@ env:
 jobs:
   session:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 55
     steps:
       - name: Get the installer
         shell: bash
@@ -64,10 +69,11 @@ jobs:
 
       - name: Set the password and wait for an incoming connection
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 40
         env:
           SESSION_PASSWORD: ${{ secrets.SESSION_PASSWORD }}
           WAIT_SECONDS: ${{ inputs.wait-seconds }}
+          HOLD_SECONDS: ${{ inputs.hold-seconds }}
         run: |
           $ErrorActionPreference = 'Continue'
           $App = 'EasyRemote'
@@ -84,6 +90,9 @@ jobs:
           if (-not $ok) { Write-Host '::error::--password was not accepted'; exit 1 }
           Write-Host 'RESULT password set'
 
+          # Open the main window so the person connecting sees the program itself on the desktop.
+          try { Start-Process -FilePath $exe } catch { Write-Host 'main window was not started' }
+
           $logRoot = Join-Path $env:SystemRoot "ServiceProfiles\LocalService\AppData\Roaming\${App}\log"
           $serverLogs = Join-Path $logRoot 'server'
           $deadline = (Get-Date).AddSeconds([int]$env:WAIT_SECONDS)
@@ -95,7 +104,20 @@ jobs:
             Start-Sleep -Seconds 5
           }
           Write-Host "RESULT incoming connection seen: $found"
-          if ($found) { Start-Sleep -Seconds 50 }
+          if ($found) {
+            # Keep the machine up while the session is in use; stop once every connection has closed.
+            $holdUntil = (Get-Date).AddSeconds([int]$env:HOLD_SECONDS)
+            $minUntil = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $holdUntil) {
+              Start-Sleep -Seconds 5
+              if ((Get-Date) -lt $minUntil) { continue }
+              $files = Get-ChildItem -LiteralPath $serverLogs -File -ErrorAction SilentlyContinue
+              $nOpened = @($files | ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern 'Connection opened from' -SimpleMatch }).Count
+              $nClosed = @($files | ForEach-Object { Select-String -LiteralPath $_.FullName -Pattern 'Connection closed:' -SimpleMatch }).Count
+              if ($nClosed -ge $nOpened) { break }
+            }
+            Write-Host "RESULT session held until: $(if ((Get-Date) -lt $holdUntil) { 'connection closed' } else { 'hold time ran out' })"
+          }
 
           # Report only where each log line came from (level + source location), never its text:
           # the text holds the peer's address, ID and name.
